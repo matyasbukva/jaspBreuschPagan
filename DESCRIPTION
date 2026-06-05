@@ -1,9 +1,9 @@
 Package: jaspBreuschPagan
 Type: Package
 Title: Breusch-Pagan Test Module for JASP
-Version: 0.1.0
+Version: 0.1.1
 Date: 2026-05-21
-Author: Your Name
+Author: Matyas Bukva
 Website: jasp-stats.org
 Maintainer: Your Name <you@example.com>
 Description: Performs the Breusch-Pagan test for heteroskedasticity in linear

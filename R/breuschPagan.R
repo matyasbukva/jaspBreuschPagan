@@ -6,36 +6,30 @@
 # published by the Free Software Foundation, either version 3 of the
 # License, or (at your option) any later version.
 #
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
 # You should have received a copy of the GNU Affero General Public
 # License along with this program.  If not, see
 # <http://www.gnu.org/licenses/>.
 #
 
-# Breusch-Pagan test for heteroskedasticity in linear regression.
+# Breusch-Pagan test for heteroskedasticity.
 #
-# The test is computed by hand (not via a packaged routine) so that every
-# intermediate quantity can be shown to the user. The pipeline is:
-#   1. Fit the main OLS regression  y = b0 + b1 x1 + ... + bk xk + u
-#   2. Take the squared residuals  u_hat^2
+# The USER supplies the residuals of an already-fitted regression, plus that
+# regression's predictors. This module does NOT fit a model itself; it takes
+# the residuals as u directly. The pipeline is:
+#   1. Take the user-provided residuals as u
+#   2. Square them: u^2
 #   3. Fit the auxiliary regression of the (scaled) squared residuals on the
-#      same predictors and read off its R^2
+#      predictors and read off its R^2
 #   4. The LM statistic is n * R^2_aux  ~  Chi^2(k)  under homoskedasticity
 #
-# Two flavours are offered:
-#   - Koenker (studentized): regress u_hat^2 directly on the predictors.
-#     This is the robust default and is what JASP / lmtest::bptest report.
-#   - Original Breusch-Pagan (1979): regress u_hat^2 / (RSS/n) on the
-#     predictors and use SS_explained / 2 as the statistic. This assumes
-#     normal errors and is sensitive to that assumption.
+# Two flavours:
+#   - Koenker (studentized): regress u^2 directly; LM = n * R^2. Robust default,
+#     matches lmtest::bptest.
+#   - Original Breusch-Pagan (1979): regress u^2 / (RSS/n); statistic is
+#     SS_explained / 2. Assumes normal errors.
 
 breuschPagan <- function(jaspResults, dataset, options) {
 
-  # 1. Read & check the data ----------------------------------------------
   ready <- options[["dependent"]] != "" && length(options[["covariates"]]) > 0
 
   if (is.null(dataset))
@@ -44,10 +38,8 @@ breuschPagan <- function(jaspResults, dataset, options) {
   if (ready)
     .bpCheckErrors(dataset, options)
 
-  # 2. Compute the test (cached as a state object) ------------------------
   bpResults <- .bpComputeResults(jaspResults, dataset, options, ready)
 
-  # 3. Build the output tables / plots ------------------------------------
   .bpMainTable(jaspResults, bpResults, options, ready)
 
   if (options[["auxiliaryRegression"]])
@@ -60,21 +52,14 @@ breuschPagan <- function(jaspResults, dataset, options) {
 }
 
 
-# ---------------------------------------------------------------------------
-# Data reading
-# ---------------------------------------------------------------------------
 .bpReadData <- function(options, ready) {
   if (!ready)
     return(data.frame())
-
   variables <- c(options[["dependent"]], unlist(options[["covariates"]]))
   return(.readDataSetToEnd(columns.as.numeric = variables))
 }
 
 
-# ---------------------------------------------------------------------------
-# Error checks
-# ---------------------------------------------------------------------------
 .bpCheckErrors <- function(dataset, options) {
   .hasErrors(
     dataset              = dataset,
@@ -85,12 +70,8 @@ breuschPagan <- function(jaspResults, dataset, options) {
 }
 
 
-# ---------------------------------------------------------------------------
-# Core computation
-# ---------------------------------------------------------------------------
 .bpComputeResults <- function(jaspResults, dataset, options, ready) {
 
-  # Re-use a previously computed result if nothing relevant changed
   if (!is.null(jaspResults[["bpState"]]))
     return(jaspResults[["bpState"]]$object)
 
@@ -117,32 +98,28 @@ breuschPagan <- function(jaspResults, dataset, options) {
   dependent  <- options[["dependent"]]
   covariates <- unlist(options[["covariates"]])
 
-  # --- 1. main regression ------------------------------------------------
-  # dataset already holds decoded (human-readable) column names, so we build
-  # the formula directly from them, quoting with backticks to be safe.
   df <- dataset
-  mainFormula <- as.formula(paste0(
-    "`", dependent, "` ~ ",
-    paste0("`", covariates, "`", collapse = " + ")
-  ))
-  mainFit <- stats::lm(mainFormula, data = df)
 
-  u      <- stats::residuals(mainFit)
+  # --- 1. residuals provided directly by the user -----------------------
+  # The "dependent" column IS the residual series from an already-fitted
+  # regression. We do NOT fit a model here; we use it as u directly.
+  keep <- stats::complete.cases(df[, c(dependent, covariates), drop = FALSE])
+  df   <- df[keep, , drop = FALSE]
+
+  u      <- df[[dependent]]
   n      <- length(u)
   k      <- length(covariates)            # df of the test
   uSq    <- u^2
   rss    <- sum(uSq)
-  sigma2 <- rss / n                        # ML variance estimate
+  sigma2 <- rss / n                        # mean of squared residuals
 
   # --- 2. auxiliary regression ------------------------------------------
-  auxData <- df
+  auxData  <- df
   testType <- options[["testType"]]
 
   if (testType == "koenker") {
-    # studentized BP: regress raw squared residuals on predictors
     auxData[["..uSq.."]] <- uSq
   } else {
-    # original BP (1979): regress scaled squared residuals
     auxData[["..uSq.."]] <- uSq / sigma2
   }
 
@@ -158,7 +135,6 @@ breuschPagan <- function(jaspResults, dataset, options) {
   if (testType == "koenker") {
     statistic <- n * r2Aux
   } else {
-    # original BP: half the explained sum of squares of the scaled aux reg
     fittedAux <- stats::fitted(auxFit)
     ssExplained <- sum((fittedAux - mean(auxData[["..uSq.."]]))^2)
     statistic <- ssExplained / 2
@@ -167,27 +143,24 @@ breuschPagan <- function(jaspResults, dataset, options) {
   pValue <- stats::pchisq(statistic, df = k, lower.tail = FALSE)
 
   return(list(
-    statistic   = statistic,
-    df          = k,
-    pValue      = pValue,
-    n           = n,
-    r2Aux       = r2Aux,
-    sigma2      = sigma2,
-    auxCoefs    = stats::coef(auxFit),
-    auxSE       = auxSumm$coefficients[, "Std. Error"],
-    auxT        = auxSumm$coefficients[, "t value"],
-    auxP        = auxSumm$coefficients[, "Pr(>|t|)"],
-    coefNames   = c("(Intercept)", covariates),
-    residuals   = u,
-    fittedMain  = stats::fitted(mainFit),
-    testType    = testType
+    statistic = statistic,
+    df        = k,
+    pValue    = pValue,
+    n         = n,
+    r2Aux     = r2Aux,
+    sigma2    = sigma2,
+    auxCoefs  = stats::coef(auxFit),
+    auxSE     = auxSumm$coefficients[, "Std. Error"],
+    auxT      = auxSumm$coefficients[, "t value"],
+    auxP      = auxSumm$coefficients[, "Pr(>|t|)"],
+    coefNames = c("(Intercept)", covariates),
+    residuals = u,
+    fittedAux = stats::fitted(auxFit),
+    testType  = testType
   ))
 }
 
 
-# ---------------------------------------------------------------------------
-# Main results table
-# ---------------------------------------------------------------------------
 .bpMainTable <- function(jaspResults, bpResults, options, ready) {
 
   if (!is.null(jaspResults[["bpTable"]]))
@@ -235,9 +208,6 @@ breuschPagan <- function(jaspResults, dataset, options) {
 }
 
 
-# ---------------------------------------------------------------------------
-# Auxiliary regression table (optional)
-# ---------------------------------------------------------------------------
 .bpAuxiliaryTable <- function(jaspResults, bpResults, options, ready) {
 
   if (!is.null(jaspResults[["bpAuxTable"]]))
@@ -275,16 +245,13 @@ breuschPagan <- function(jaspResults, dataset, options) {
 }
 
 
-# ---------------------------------------------------------------------------
-# Residual scatter plot (optional)
-# ---------------------------------------------------------------------------
 .bpResidualPlot <- function(jaspResults, bpResults, options, ready) {
 
   if (!is.null(jaspResults[["bpPlot"]]))
     return()
 
   plot <- createJaspPlot(
-    title  = gettext("Residuals vs. fitted values"),
+    title  = gettext("Residuals vs. predicted squared residuals"),
     width  = 480,
     height = 320
   )
@@ -297,7 +264,7 @@ breuschPagan <- function(jaspResults, dataset, options) {
     return()
 
   plotData <- data.frame(
-    fitted    = bpResults[["fittedMain"]],
+    fitted    = bpResults[["fittedAux"]],
     residuals = bpResults[["residuals"]]
   )
 
@@ -307,8 +274,8 @@ breuschPagan <- function(jaspResults, dataset, options) {
   p <- ggplot2::ggplot(plotData, ggplot2::aes(x = fitted, y = residuals)) +
     ggplot2::geom_hline(yintercept = 0, linetype = "dashed", colour = "darkred") +
     jaspGraphs::geom_point() +
-    ggplot2::scale_x_continuous(name = gettext("Fitted values"),  breaks = xBreaks, limits = range(xBreaks)) +
-    ggplot2::scale_y_continuous(name = gettext("Residuals"),      breaks = yBreaks, limits = range(yBreaks))
+    ggplot2::scale_x_continuous(name = gettext("Predicted squared residual (auxiliary fit)"), breaks = xBreaks, limits = range(xBreaks)) +
+    ggplot2::scale_y_continuous(name = gettext("Residual"), breaks = yBreaks, limits = range(yBreaks))
 
   p <- jaspGraphs::themeJasp(p)
 
